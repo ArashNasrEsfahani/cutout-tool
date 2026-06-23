@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cutout — in-browser background eraser</title>
+<meta name="description" content="A tiny privacy-first image cutout tool. Erase backgrounds, clean edges, crop and export a trimmed PNG — all in your browser, nothing uploaded.">
+<style>
+  :root{
+    --bg:#f6f6f1;          /* warm paper white */
+    --panel:#ffffff;
+    --line:#e7e6df;
+    --line-2:#d9d8cf;
+    --ink:#1c1d22;
+    --dim:#8a8a80;
+    --accent:#0f9d77;      /* teal */
+    --accent-ink:#053026;
+    --accent2:#2563eb;     /* blue */
+    --dot:rgba(20,22,30,.07);
+    --shadow:0 1px 0 rgba(20,22,30,.03), 0 1px 2px rgba(20,22,30,.06);
+  }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; height:100%; color:var(--ink);
+    font-family:ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif; }
+  body{
+    display:flex; flex-direction:column; overflow:hidden;
+    background-color:var(--bg);
+    /* layered texture: fine dot grid + soft corner blooms */
+    background-image:
+      radial-gradient(circle at 18% -10%, rgba(15,157,119,.07), transparent 42%),
+      radial-gradient(circle at 96% 8%, rgba(37,99,235,.06), transparent 38%),
+      radial-gradient(var(--dot) 1px, transparent 1.4px);
+    background-size:auto, auto, 18px 18px;
+    background-position:0 0, 0 0, 0 0;
+  }
+  /* fractal-noise grain overlay for real texture */
+  body::before{
+    content:""; position:fixed; inset:0; pointer-events:none; z-index:50;
+    opacity:.5; mix-blend-mode:multiply;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+  }
+
+  /* ---------- toolbar ---------- */
+  .bar{ position:relative; z-index:2; display:flex; flex-wrap:wrap; align-items:center; gap:.5rem .7rem;
+    padding:.55rem .85rem; background:rgba(255,255,255,.86); backdrop-filter:blur(6px);
+    border-bottom:1px solid var(--line);
+    background-image:radial-gradient(var(--dot) 1px, transparent 1.3px); background-size:16px 16px; }
+  .brand{ display:flex; align-items:center; gap:.5rem; padding-right:.85rem; border-right:1px solid var(--line); }
+  .mark{ width:26px; height:26px; border-radius:8px; display:grid; place-items:center; color:#fff; font-size:.95rem;
+    background:linear-gradient(135deg, var(--accent), #0c7e60); box-shadow:var(--shadow); }
+  .brand b{ font-size:.92rem; letter-spacing:.01em; }
+  .group{ display:flex; align-items:center; gap:.35rem; padding-right:.7rem; border-right:1px solid var(--line); }
+  .group:last-of-type{ border-right:none; }
+  label.lbl{ font-size:.7rem; color:var(--dim); text-transform:uppercase; letter-spacing:.09em; }
+  button{ font:inherit; font-size:.82rem; color:var(--ink); background:#fff;
+    border:1px solid var(--line-2); border-radius:8px; padding:.4rem .62rem; cursor:pointer;
+    box-shadow:var(--shadow); transition:border-color .12s, background .12s, transform .04s; }
+  button:hover{ border-color:#bdbcb0; }
+  button:active{ transform:translateY(.5px); }
+  button.tool.active{ background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600;
+    box-shadow:0 1px 2px rgba(15,157,119,.35); }
+  button.go{ background:var(--accent2); border-color:var(--accent2); color:#fff; font-weight:600;
+    box-shadow:0 1px 2px rgba(37,99,235,.35); }
+  button.go:hover{ background:#1d54d4; }
+  input[type=range]{ width:118px; accent-color:var(--accent); }
+  .val{ font-size:.78rem; color:var(--dim); min-width:2.4rem; display:inline-block; }
+  .hint{ font-size:.74rem; color:var(--dim); }
+  .hint b{ color:var(--ink); font-weight:600; }
+  kbd{ background:#fff; border:1px solid var(--line-2); border-bottom-width:2px; border-radius:5px;
+    padding:.05rem .35rem; font-size:.72rem; box-shadow:var(--shadow); }
+
+  /* ---------- stage ---------- */
+  #stage{ position:relative; z-index:1; flex:1; overflow:hidden; }
+  #view{ position:absolute; inset:0; width:100%; height:100%; display:block; cursor:crosshair;
+    /* light checkerboard for transparency */
+    background-color:#ffffff;
+    background-image:
+      linear-gradient(45deg, #eceae1 25%, transparent 25%),
+      linear-gradient(-45deg, #eceae1 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #eceae1 75%),
+      linear-gradient(-45deg, transparent 75%, #eceae1 75%);
+    background-size:22px 22px; background-position:0 0, 0 11px, 11px -11px, -11px 0; }
+  #view.bg-white{ background:#ffffff; }
+  #view.bg-dark { background:#171821; }
+  #view.bg-dots { background:#ffffff;
+    background-image:radial-gradient(rgba(20,22,30,.12) 1.4px, transparent 1.6px); background-size:16px 16px; }
+  #view.panning{ cursor:grab; }
+
+  /* ---------- empty state ---------- */
+  .drop{ position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; }
+  .drop.hide{ display:none; }
+  .drop .card{ display:flex; flex-direction:column; align-items:center; gap:.55rem; text-align:center;
+    color:var(--dim); padding:2.4rem 2.8rem; border-radius:18px; background:rgba(255,255,255,.82);
+    border:1.5px dashed var(--line-2); box-shadow:0 18px 50px -28px rgba(20,22,30,.4);
+    background-image:radial-gradient(var(--dot) 1px, transparent 1.3px); background-size:14px 14px; }
+  .drop .ico{ width:46px; height:46px; border-radius:13px; display:grid; place-items:center; font-size:1.3rem; color:#fff;
+    background:linear-gradient(135deg, var(--accent), #0c7e60); box-shadow:0 8px 18px -8px rgba(15,157,119,.7); }
+  .drop strong{ color:var(--ink); font-size:1.05rem; }
+  .drop small{ max-width:24rem; line-height:1.45; }
+  #status{ position:absolute; left:12px; bottom:10px; z-index:3; font-size:.74rem; color:var(--dim);
+    background:rgba(255,255,255,.86); border:1px solid var(--line); padding:.28rem .55rem; border-radius:8px;
+    box-shadow:var(--shadow); }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div class="brand">
+      <span class="mark">✦</span><b>Cutout</b>
+    </div>
+    <div class="group">
+      <button class="tool active" data-tool="magic" title="Click a background area to erase it">✦ Magic erase</button>
+      <button class="tool" data-tool="erase" title="Paint to erase">⌫ Erase</button>
+      <button class="tool" data-tool="restore" title="Paint to bring pixels back">↺ Restore</button>
+      <button class="tool" data-tool="crop" title="Drag a box, release to crop">⛶ Crop</button>
+      <button class="tool" data-tool="pan" title="Drag to move (or hold Space)">✋ Pan</button>
+    </div>
+    <div class="group">
+      <label class="lbl">Tol</label>
+      <input id="tol" type="range" min="1" max="140" value="34">
+      <span class="val" id="tolVal">34</span>
+    </div>
+    <div class="group">
+      <label class="lbl">Brush</label>
+      <input id="brush" type="range" min="3" max="120" value="26">
+      <span class="val" id="brushVal">26</span>
+    </div>
+    <div class="group">
+      <label class="lbl">View</label>
+      <button id="bgBtn" title="Cycle preview background">▦ Checker</button>
+      <button id="fitBtn">Fit</button>
+    </div>
+    <div class="group">
+      <button id="undoBtn" title="Ctrl+Z">↶ Undo</button>
+      <button id="resetBtn">Reset</button>
+    </div>
+    <div class="group">
+      <button id="openBtn">Open image…</button>
+      <button id="dlBtn" class="go">⬇ Download PNG</button>
+    </div>
+    <span class="hint">Tip: <b>Crop</b> tight first, then <b>Magic erase</b> the background, then clean edges with <b>Erase</b>. <kbd>Space</kbd>=pan, <kbd>scroll</kbd>=zoom.</span>
+    <input id="file" type="file" accept="image/*" hidden>
+  </div>
+
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div class="drop" id="drop">
+      <div class="card">
+        <span class="ico">⬚</span>
+        <strong>Drop an image here</strong>
+        <small>or click “Open image…”. Everything runs locally — your photo never leaves this machine.</small>
+      </div>
+    </div>
+    <div id="status">no image</div>
+  </div>
+
+<script>
+(() => {
+  const view = document.getElementById('view');
+  const vctx = view.getContext('2d');
+  const stage = document.getElementById('stage');
+  const drop = document.getElementById('drop');
+  const status = document.getElementById('status');
+  const fileInput = document.getElementById('file');
+
+  // work = current edited pixels (with alpha); orig = pristine source for Restore.
+  let work = document.createElement('canvas');
+  let wctx = work.getContext('2d', { willReadFrequently: true });
+  let orig = document.createElement('canvas');
+  let octx = orig.getContext('2d');
+
+  let zoom = 1, panX = 0, panY = 0;
+  let tool = 'magic', tolerance = 34, brush = 26, loaded = false;
+  let spaceDown = false;
+  const bgModes = ['', 'bg-white', 'bg-dark', 'bg-dots'];
+  const bgNames = ['▦ Checker', '◻ White', '◼ Dark', '⋮ Dots'];
+  let bgIdx = 0;
+  const undoStack = [];
+
+  /* ---------- sizing ---------- */
+  function resizeView() {
+    view.width = stage.clientWidth;
+    view.height = stage.clientHeight;
+    render();
+  }
+  window.addEventListener('resize', resizeView);
+
+  function fit() {
+    if (!loaded) return;
+    const pad = 40;
+    const sx = (view.width - pad) / work.width;
+    const sy = (view.height - pad) / work.height;
+    zoom = Math.min(sx, sy);
+    panX = (view.width - work.width * zoom) / 2;
+    panY = (view.height - work.height * zoom) / 2;
+    render();
+  }
+
+  /* ---------- render ---------- */
+  let cropRect = null; // screen-space {x,y,w,h} while dragging
+  function render() {
+    vctx.clearRect(0, 0, view.width, view.height);
+    if (loaded) {
+      vctx.imageSmoothingEnabled = false;
+      vctx.drawImage(work, panX, panY, work.width * zoom, work.height * zoom);
+    }
+    if (cropRect) {
+      vctx.save();
+      vctx.strokeStyle = '#0f9d77';
+      vctx.lineWidth = 1.5;
+      vctx.setLineDash([6, 4]);
+      vctx.strokeRect(cropRect.x, cropRect.y, cropRect.w, cropRect.h);
+      vctx.fillStyle = 'rgba(15,157,119,.12)';
+      vctx.fillRect(cropRect.x, cropRect.y, cropRect.w, cropRect.h);
+      vctx.restore();
+    }
+  }
+
+  /* ---------- coordinate mapping ---------- */
+  function toImg(e) {
+    const r = view.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    return { x: (mx - panX) / zoom, y: (my - panY) / zoom, mx, my };
+  }
+
+  /* ---------- load ---------- */
+  function loadImage(src) {
+    const im = new Image();
+    im.onload = () => {
+      work.width = orig.width = im.naturalWidth;
+      work.height = orig.height = im.naturalHeight;
+      octx.clearRect(0, 0, orig.width, orig.height);
+      octx.drawImage(im, 0, 0);
+      wctx.clearRect(0, 0, work.width, work.height);
+      wctx.drawImage(im, 0, 0);
+      loaded = true;
+      undoStack.length = 0;
+      drop.classList.add('hide');
+      resizeView();
+      fit();
+      setStatus();
+    };
+    im.onerror = () => { status.textContent = 'could not load image'; };
+    im.src = src;
+  }
+  function loadFile(f) {
+    if (!f || !f.type.startsWith('image/')) return;
+    const url = URL.createObjectURL(f);
+    loadImage(url);
+  }
+  function setStatus(extra) {
+    if (!loaded) { status.textContent = 'no image'; return; }
+    status.textContent = `${work.width}×${work.height}px · ${Math.round(zoom*100)}% · ${tool}` + (extra ? ' · ' + extra : '');
+  }
+
+  /* ---------- undo ---------- */
+  function pushUndo() {
+    if (!loaded) return;
+    undoStack.push({
+      w: work.width, h: work.height,
+      work: wctx.getImageData(0, 0, work.width, work.height),
+      orig: octx.getImageData(0, 0, orig.width, orig.height)
+    });
+    if (undoStack.length > 14) undoStack.shift();
+  }
+  function undo() {
+    const s = undoStack.pop();
+    if (!s) return;
+    work.width = orig.width = s.w; work.height = orig.height = s.h;
+    wctx.putImageData(s.work, 0, 0);
+    octx.putImageData(s.orig, 0, 0);
+    render(); setStatus();
+  }
+
+  /* ---------- magic erase (contiguous flood) ---------- */
+  function magicErase(ix, iy) {
+    const x = ix | 0, y = iy | 0, w = work.width, h = work.height;
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    pushUndo();
+    const id = wctx.getImageData(0, 0, w, h);
+    const d = id.data;
+    const i0 = (y * w + x) * 4;
+    if (d[i0 + 3] === 0) { undoStack.pop(); return; }
+    const sr = d[i0], sg = d[i0 + 1], sb = d[i0 + 2], tol = tolerance;
+    const visited = new Uint8Array(w * h);
+    const stack = [y * w + x];
+    visited[y * w + x] = 1;
+    let count = 0;
+    while (stack.length) {
+      const p = stack.pop();
+      const i = p * 4;
+      if (d[i + 3] === 0) continue;
+      if (Math.max(Math.abs(d[i] - sr), Math.abs(d[i+1] - sg), Math.abs(d[i+2] - sb)) > tol) continue;
+      d[i + 3] = 0; count++;
+      const px = p % w, py = (p / w) | 0;
+      if (px > 0 && !visited[p - 1]) { visited[p - 1] = 1; stack.push(p - 1); }
+      if (px < w - 1 && !visited[p + 1]) { visited[p + 1] = 1; stack.push(p + 1); }
+      if (py > 0 && !visited[p - w]) { visited[p - w] = 1; stack.push(p - w); }
+      if (py < h - 1 && !visited[p + w]) { visited[p + w] = 1; stack.push(p + w); }
+    }
+    wctx.putImageData(id, 0, 0);
+    render(); setStatus(count + ' px erased');
+  }
+
+  /* ---------- brush erase / restore ---------- */
+  function brushAt(ix, iy, mode) {
+    const r = brush / 2;
+    wctx.save();
+    if (mode === 'erase') {
+      wctx.globalCompositeOperation = 'destination-out';
+      wctx.beginPath(); wctx.arc(ix, iy, r, 0, Math.PI * 2); wctx.fill();
+    } else { // restore
+      wctx.globalCompositeOperation = 'source-over';
+      wctx.beginPath(); wctx.arc(ix, iy, r, 0, Math.PI * 2); wctx.closePath();
+      wctx.clip();
+      wctx.drawImage(orig, 0, 0);
+    }
+    wctx.restore();
+  }
+
+  /* ---------- crop ---------- */
+  function applyCrop(s) {
+    let { x, y, w, h } = s;
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    x = Math.max(0, Math.round(x)); y = Math.max(0, Math.round(y));
+    w = Math.round(w); h = Math.round(h);
+    w = Math.min(w, work.width - x); h = Math.min(h, work.height - y);
+    if (w < 4 || h < 4) return;
+    pushUndo();
+    const nw = document.createElement('canvas'), nwx = nw.getContext('2d', { willReadFrequently: true });
+    const no = document.createElement('canvas'), nox = no.getContext('2d');
+    nw.width = no.width = w; nw.height = no.height = h;
+    nwx.drawImage(work, x, y, w, h, 0, 0, w, h);
+    nox.drawImage(orig, x, y, w, h, 0, 0, w, h);
+    work = nw; wctx = nwx; orig = no; octx = nox;
+    fit(); setStatus('cropped');
+  }
+
+  /* ---------- pointer handling ---------- */
+  let isDown = false, mode = null, cropStartImg = null, panStart = null;
+  view.addEventListener('pointerdown', (e) => {
+    if (!loaded) return;
+    view.setPointerCapture(e.pointerId);
+    isDown = true;
+    const p = toImg(e);
+    if (tool === 'pan' || spaceDown) { mode = 'pan'; panStart = { x: e.clientX - panX, y: e.clientY - panY }; return; }
+    if (tool === 'magic') { mode = 'magic'; magicErase(p.x, p.y); return; }
+    if (tool === 'crop') { mode = 'crop'; cropStartImg = p; cropRect = { x: p.mx, y: p.my, w: 0, h: 0 }; return; }
+    if (tool === 'erase' || tool === 'restore') { mode = tool; pushUndo(); brushAt(p.x, p.y, tool); render(); }
+  });
+  view.addEventListener('pointermove', (e) => {
+    if (!loaded) return;
+    const p = toImg(e);
+    if (!isDown) { return; }
+    if (mode === 'pan') { panX = e.clientX - panStart.x; panY = e.clientY - panStart.y; render(); return; }
+    if (mode === 'erase' || mode === 'restore') { brushAt(p.x, p.y, mode); render(); return; }
+    if (mode === 'crop') { cropRect = { x: cropStartImg.mx, y: cropStartImg.my, w: p.mx - cropStartImg.mx, h: p.my - cropStartImg.my }; render(); }
+  });
+  view.addEventListener('pointerup', (e) => {
+    if (mode === 'crop' && cropStartImg) {
+      const p = toImg(e);
+      applyCrop({ x: cropStartImg.x, y: cropStartImg.y, w: p.x - cropStartImg.x, h: p.y - cropStartImg.y });
+      cropRect = null; render();
+    }
+    isDown = false; mode = null; cropStartImg = null; setStatus();
+  });
+
+  view.addEventListener('wheel', (e) => {
+    if (!loaded) return;
+    e.preventDefault();
+    const r = view.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    const ix = (mx - panX) / zoom, iy = (my - panY) / zoom;
+    const f = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    zoom = Math.max(0.05, Math.min(40, zoom * f));
+    panX = mx - ix * zoom; panY = my - iy * zoom;
+    render(); setStatus();
+  }, { passive: false });
+
+  /* ---------- toolbar ---------- */
+  document.querySelectorAll('.tool').forEach(b => b.addEventListener('click', () => {
+    document.querySelectorAll('.tool').forEach(x => x.classList.remove('active'));
+    b.classList.add('active'); tool = b.dataset.tool;
+    view.classList.toggle('panning', tool === 'pan'); setStatus();
+  }));
+  const tol = document.getElementById('tol'), tolVal = document.getElementById('tolVal');
+  tol.addEventListener('input', () => { tolerance = +tol.value; tolVal.textContent = tol.value; });
+  const brushEl = document.getElementById('brush'), brushVal = document.getElementById('brushVal');
+  brushEl.addEventListener('input', () => { brush = +brushEl.value; brushVal.textContent = brushEl.value; });
+  document.getElementById('bgBtn').addEventListener('click', () => {
+    view.classList.remove(...bgModes.filter(Boolean));
+    bgIdx = (bgIdx + 1) % bgModes.length;
+    if (bgModes[bgIdx]) view.classList.add(bgModes[bgIdx]);
+    document.getElementById('bgBtn').textContent = bgNames[bgIdx];
+  });
+  document.getElementById('fitBtn').addEventListener('click', fit);
+  document.getElementById('undoBtn').addEventListener('click', undo);
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    if (!loaded) return; pushUndo();
+    wctx.clearRect(0, 0, work.width, work.height); wctx.drawImage(orig, 0, 0); render(); setStatus('reset');
+  });
+  document.getElementById('openBtn').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => loadFile(fileInput.files[0]));
+
+  document.getElementById('dlBtn').addEventListener('click', () => {
+    if (!loaded) return;
+    // trim transparent margins
+    const id = wctx.getImageData(0, 0, work.width, work.height), d = id.data;
+    let minX = work.width, minY = work.height, maxX = -1, maxY = -1;
+    for (let y = 0; y < work.height; y++) for (let x = 0; x < work.width; x++) {
+      if (d[(y * work.width + x) * 4 + 3] > 8) {
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+      }
+    }
+    if (maxX < 0) { status.textContent = 'nothing to export'; return; }
+    const w = maxX - minX + 1, h = maxY - minY + 1;
+    const out = document.createElement('canvas'); out.width = w; out.height = h;
+    out.getContext('2d').drawImage(work, minX, minY, w, h, 0, 0, w, h);
+    const a = document.createElement('a');
+    a.download = 'cutout.png';
+    a.href = out.toDataURL('image/png');
+    a.click();
+    setStatus(`exported ${w}×${h}`);
+  });
+
+  /* ---------- keyboard + drag-drop ---------- */
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') { spaceDown = true; view.classList.add('panning'); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') { spaceDown = false; if (tool !== 'pan') view.classList.remove('panning'); }
+  });
+  ['dragenter', 'dragover'].forEach(ev => stage.addEventListener(ev, e => { e.preventDefault(); }));
+  stage.addEventListener('drop', e => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
+
+  /* ---------- optional ?src= for quick load ---------- */
+  const params = new URLSearchParams(location.search);
+  if (params.get('src')) loadImage(params.get('src'));
+
+  resizeView();
+})();
+</script>
+</body>
+</html>
